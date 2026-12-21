@@ -18,7 +18,7 @@ text = subprocess.check_output([binary,'--diagnose','--module-store-path',out/'m
 checks = {
     'no_vendor_components': not any(p.suffix in ('.apk','.so','.py','.jar','.pcap') or p.name == 'emulator' for p in files),
     'no_vendor_runtime': all(value not in contents for value in forbidden),
-    'local_record_only': f'Saved HK365 X8: {did} (192.168.1.120) · local setup only' in text,
+    'direct_lan_only': f'Saved HK365 X8: {did} (192.168.1.120) · direct LAN' in text,
     'no_ha10_entry': not (out/'modules.json').exists()
 }
 report = {'passed': all(checks.values()), 'checks': checks}

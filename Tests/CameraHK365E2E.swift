@@ -88,7 +88,7 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
                 finish(["restored_after_restart": restored.count == 1 && restored.first?.deviceID == CommandLine.arguments[3],
                         "verified_address_saved": restored.first?.address == CommandLine.arguments[4],
                         "no_password_saved": Set(object?.first?.keys.map { $0 } ?? []) == ["deviceID", "address"],
-                        "no_ha10_stream": status.contains("暂不支持") && connection.writes == 0])
+                        "no_ha10_stream": connection.writes == 0 && status.contains("已保存")])
             }
             return
         }

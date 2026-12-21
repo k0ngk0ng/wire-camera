@@ -19,6 +19,10 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     private let ipAddress = NSTextField()
     private let findButton = NSButton(title: "查找", target: nil, action: nil)
     private lazy var findBeforePassword = findButton.trailingAnchor.constraint(equalTo: devicePassword.leadingAnchor, constant: -18)
+    private lazy var localPasswordPosition = [
+        devicePassword.leadingAnchor.constraint(equalTo: wifiName.leadingAnchor),
+        devicePassword.centerYAnchor.constraint(equalTo: wifiName.centerYAnchor)
+    ]
     private let status = NSTextField(wrappingLabelWithString: "正在准备蓝牙…")
     private let connectButton = NSButton(title: "连接 Wi-Fi", target: nil, action: nil)
     private let cancelButton = NSButton(title: "关闭", target: nil, action: nil)
@@ -64,6 +68,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     private var presented = false
     private let knownIdentifiers: [UUID]
     var onConfigured: ((CameraModuleIdentity) -> Void)?
+    var onLocalPreview: ((String, String, String) -> Void)?
     var onCancelNetwork: (() -> Void)?
     var onNetworkFound: ((CameraModuleNetworkDevice, String?) -> Void)?
 
@@ -75,7 +80,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         buildPanel()
     }
 
-    func present(for parent: NSWindow, existingDeviceID: String? = nil, savedDevices: [CameraModuleNetworkDevice] = [], listenOnly: Bool = false) {
+    func present(for parent: NSWindow, existingDeviceID: String? = nil, savedDevices: [CameraModuleNetworkDevice] = [], listenOnly: Bool = false, localDeviceID: String? = nil) {
         presented = true
         for device in savedDevices {
             manualAddresses[device.deviceID] = device.address
@@ -84,6 +89,12 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         }
         if panel.sheetParent == nil { parent.beginSheet(panel) }
         panel.makeKeyAndOrderFront(nil)
+        if let localDeviceID, hk365Store.devices.contains(where: { $0.deviceID == localDeviceID }) {
+            rebuildModulePicker(selecting: "hk365:\(localDeviceID)")
+            selectModule()
+            panel.makeFirstResponder(devicePassword)
+            return
+        }
         if listenOnly {
             status.stringValue = "正在等待 X8 局域网广播…"
             scanButton.isEnabled = false
@@ -230,6 +241,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     func controlTextDidChange(_ notification: Notification) {
         if notification.object as? NSComboBox === wifiName { isolation.state = .off }
         if notification.object as? NSTextField === ipAddress {
+            isolation.state = .off
             if savedHK365ID != nil && !busy { status.stringValue = "核对后将保存可达的局域网地址。" }
             updateControls()
             return
@@ -251,23 +263,32 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         ipAddress.isEnabled = !busy && selectedCandidateIP == nil
         let saved = savedHK365ID != nil
         let candidate = selectedCandidateIP != nil
+        let localLogin = saved && onLocalPreview != nil
         findButton.isHidden = candidate
         let address = saved ? HK365Store.privateAddress(ipAddress.stringValue) : try? CameraModuleNetworkProtocol.manualAddress(ipAddress.stringValue)
         findButton.isEnabled = !busy && !candidate && address != nil
         findButton.title = manualSearching ? "查找中…" : (saved ? "核对地址" : "查找")
-        connectButton.isHidden = saved || candidate
+        connectButton.isHidden = (saved && !localLogin) || candidate
         let canEdit = !busy && !configured && !hk365Sent && !saved && !candidate && configuredIdentity == nil && selectedNetworkCandidate == nil
         wifiName.isEnabled = canEdit
         password.isEnabled = canEdit
         wifiRefresh.isEnabled = canEdit
-        devicePassword.isEnabled = canEdit && hk365ID != nil
-        devicePassword.isHidden = hk365ID == nil
+        devicePassword.isEnabled = (canEdit && hk365ID != nil) || (localLogin && !busy)
+        devicePassword.isHidden = hk365ID == nil && !localLogin
+        devicePasswordLabel.stringValue = localLogin ? "X8 相机密码" : "X8 相机新密码"
+        devicePassword.setAccessibilityLabel(devicePasswordLabel.stringValue)
         devicePasswordLabel.isHidden = devicePassword.isHidden
         pairingNotice.isHidden = hk365ID == nil || configured || hk365Sent
-        isolation.isHidden = pairingNotice.isHidden
-        isolation.isEnabled = !busy && ready
+        isolation.isHidden = pairingNotice.isHidden && !localLogin
+        isolation.isEnabled = !busy && (ready || localLogin)
         [wifiLabel, wifiName, wifiRefresh, passwordLabel, password].forEach { $0.isHidden = saved || candidate }
         findBeforePassword.isActive = hk365ID != nil
+        localPasswordPosition.forEach { $0.isActive = localLogin }
+        if localLogin {
+            connectButton.title = busy ? "连接中…" : "打开本地画面"
+            connectButton.isEnabled = !busy && isolation.state == .on && address != nil && HK365Provisioning.validateDevicePassword(devicePassword.stringValue) == nil
+            return
+        }
         connectButton.isEnabled = !busy && !configured && (selectedNetworkCandidate != nil || configuredIdentity != nil || (ready && configurationError == nil))
         connectButton.title = configured ? "Wi-Fi 已连接" : (busy ? "正在连接…" : (configuredIdentity != nil ? "重新连接模块" : (selectedNetworkCandidate != nil ? "打开画面" : "连接 Wi-Fi")))
     }
@@ -380,7 +401,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             if reachable {
                 do {
                     try self.hk365Store.save(deviceID: deviceID, address: address)
-                    self.status.stringValue = "地址可达，已保存。X8 暂不支持本地视频。"
+                    self.status.stringValue = "地址可达，已保存。连接前会再次核对设备编号。"
                 } catch { self.status.stringValue = "地址可达，但未能保存。请检查存储目录。" }
             } else {
                 self.status.stringValue = "地址未响应，请核对路由器中的 X8 地址。"
@@ -588,7 +609,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             } else if let device = hk365Store.devices.first(where: { "hk365:\($0.deviceID)" == key }) {
                 savedHK365ID = device.deviceID
                 ipAddress.stringValue = device.address ?? ""
-                status.stringValue = "请输入路由器中的 X8 地址。暂不支持本地视频，请在路由器上禁止相机访问外网。"
+                status.stringValue = "请核对相机编号和局域网地址。密码只用于本次本地连接。"
             } else if let device = selectedNetworkCandidate {
                 status.stringValue = "可连接摄像头模块 · \(device.address)"
             } else {
@@ -686,7 +707,25 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
 
     @objc private func connectWiFi() {
         guard !busy, !configured else { return }
-        guard savedHK365ID == nil, selectedCandidateIP == nil else { return }
+        if let id = savedHK365ID {
+            guard let onLocalPreview, isolation.state == .on,
+                  let address = HK365Store.privateAddress(ipAddress.stringValue),
+                  HK365Provisioning.validateDevicePassword(devicePassword.stringValue) == nil else { return }
+            let code = devicePassword.stringValue
+            devicePassword.stringValue = ""
+            localPeer.stop()
+            manager?.stopScan()
+            networkScanner.stop()
+            networkScanning = false
+            scanning = false
+            networkConnecting = true
+            busy = true
+            status.stringValue = "正在局域网内核对 X8 设备编号…"
+            updateControls()
+            onLocalPreview(id, address, code)
+            return
+        }
+        guard selectedCandidateIP == nil else { return }
         if let device = selectedNetworkCandidate { beginNetworkConnection(CameraModuleIdentity(deviceID: device.deviceID, salt: "", address: manualAddresses[device.deviceID])); return }
         if let configuredIdentity { beginNetworkConnection(configuredIdentity); return }
         guard ready, let selected, selected.state == .connected else { return }
@@ -833,6 +872,20 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     }
 
     func finishPreview() { closePanel() }
+
+    var awaitingLocalPassword: Bool {
+        savedHK365ID != nil && panel.isVisible && !busy && devicePassword.isEnabled && !devicePassword.isHidden &&
+            devicePassword.stringValue.isEmpty && isolation.state == .off && !connectButton.isEnabled
+    }
+
+    func submitLocalTestPassword(_ code: String) {
+        guard awaitingLocalPassword, ProcessInfo.processInfo.environment["WIRECAMERA_X8_ISOLATED"] == "1" else { return }
+        devicePassword.stringValue = code
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: devicePassword))
+        guard !connectButton.isEnabled, isolation.state == .off else { return }
+        isolation.performClick(nil)
+        connectButton.performClick(nil)
+    }
 
     private func fail(_ message: String) {
         localPeer.stop()
