@@ -7,6 +7,7 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
     private let directory = URL(fileURLWithPath: CommandLine.arguments[1])
     private var storeURL: URL { directory.appendingPathComponent("hk365.json") }
     private var saved: Bool { CommandLine.arguments.contains("--saved") }
+    private var discoveryOnly: Bool { CommandLine.arguments.contains("--discover") }
     private let interactive = CommandLine.arguments.contains("--setup")
     private let started = Date()
     private var lastStatus = ""
@@ -34,7 +35,7 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        connection.present(for: window)
+        connection.present(for: window, listenOnly: discoveryOnly)
         connection.onConfigured = { _ in self.finish(["wrong_ha10_transport": false]) }
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in self.step() }
     }
@@ -47,6 +48,24 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
         if status != lastStatus {
             lastStatus = status
             try? Data(status.utf8).write(to: directory.appendingPathComponent("status.txt"), options: .atomic)
+        }
+        if discoveryOnly {
+            if Date().timeIntervalSince(started) > 27 {
+                NSLog("X8 discovery datagrams, announcements, candidates: %@", String(describing: connection.localDiscoveryCounts))
+                finish(["timeout": false])
+                return
+            }
+            guard let picker, let index = picker.itemTitles.firstIndex(where: { $0.contains("疑似 X8") }) else { return }
+            picker.selectItem(at: index)
+            picker.sendAction(picker.action, to: picker.target)
+            let field = views.first { $0.accessibilityLabel() == "摄像头 IP 地址" } as? NSTextField
+            let protected = views.compactMap { $0 as? NSSecureTextField }
+            let start = views.compactMap { $0 as? NSButton }.first { $0.title == "连接 Wi-Fi" }
+            finish(["candidate_is_local": field.flatMap { HK365Store.privateAddress($0.stringValue) } != nil,
+                    "source_not_automatically_trusted": !FileManager.default.fileExists(atPath: storeURL.path),
+                    "no_login_or_stream": start?.isHidden == true && protected.allSatisfy { $0.isHidden },
+                    "no_configuration_written": connection.writes == 0])
+            return
         }
         if saved {
             guard Date().timeIntervalSince(started) < 20 else { finish(["saved_timeout": false]); return }
@@ -128,7 +147,7 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
 
     private func finish(_ checks: [String: Bool]) {
         let report: [String: Any] = ["passed": checks.values.allSatisfy { $0 }, "checks": checks, "hardware": true,
-                                     "mode": saved ? "saved" : (interactive ? "setup" : "discovery"), "timestamp": ISO8601DateFormatter().string(from: Date())]
+                                     "mode": discoveryOnly ? "local_broadcast" : (saved ? "saved" : (interactive ? "setup" : "bluetooth")), "timestamp": ISO8601DateFormatter().string(from: Date())]
         try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: directory.appendingPathComponent("report.json"), options: .atomic)
         connection.finishPreview()
         NSApp.terminate(nil)

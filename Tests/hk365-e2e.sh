@@ -7,7 +7,7 @@ APP="$PWD/.build/hk365-e2e/WireCameraX8.app"
 mkdir -p "$RUN_DIR" "$TMPDIR" "$CLANG_MODULE_CACHE_PATH" "$APP/Contents/MacOS"
 xcrun swiftc -swift-version 5 -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
   -framework AppKit -framework CoreBluetooth -framework CoreLocation -framework CoreWLAN -framework CoreMedia -framework VideoToolbox \
-  Sources/CameraModule{Connection,Discovery,Protocol,Network,VideoSampler,AudioSampler}.swift Sources/WiFiPasswordField.swift Sources/HK365Provisioning.swift Sources/HK365Store.swift Tests/CameraHK365E2E.swift \
+  Sources/CameraModule{Connection,Discovery,Protocol,Network,VideoSampler,AudioSampler}.swift Sources/WiFiPasswordField.swift Sources/HK365Provisioning.swift Sources/HK365Store.swift Sources/HK365LocalPeer.swift Tests/CameraHK365E2E.swift \
   -o "$APP/Contents/MacOS/WireCameraX8"
 cp Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string com.wirecamera.x8check "$APP/Contents/Info.plist"
@@ -15,7 +15,11 @@ plutil -replace CFBundleExecutable -string WireCameraX8 "$APP/Contents/Info.plis
 plutil -replace CFBundleDisplayName -string 'WireCamera X8' "$APP/Contents/Info.plist"
 codesign --force --sign - --identifier com.wirecamera.x8check "$APP"
 printf 'Artifacts: %s\n' "$RUN_DIR"
-open -n -W --stderr "$RUN_DIR/app.log" "$APP" --args "$RUN_DIR" "$@"
+if [[ "${1:-}" == --discover ]]; then
+  "$APP/Contents/MacOS/WireCameraX8" "$RUN_DIR" "$@" > "$RUN_DIR/app.log" 2>&1
+else
+  open -n -W --stderr "$RUN_DIR/app.log" "$APP" --args "$RUN_DIR" "$@"
+fi
 if [[ -f "$RUN_DIR/report.json" ]]; then
   cat "$RUN_DIR/report.json"
   [[ "$(plutil -extract passed raw "$RUN_DIR/report.json")" == true ]]
