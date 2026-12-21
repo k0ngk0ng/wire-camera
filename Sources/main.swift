@@ -6,6 +6,18 @@ import UniformTypeIdentifiers
 import AVKit
 import Vision
 
+private var moduleStoreURL: URL {
+    let arguments = CommandLine.arguments
+    if let index = arguments.firstIndex(of: "--module-store-path"), arguments.indices.contains(index + 1) {
+        return URL(fileURLWithPath: arguments[index + 1])
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WireCamera/modules.json")
+}
+
+private var hk365StoreURL: URL {
+    moduleStoreURL.deletingLastPathComponent().appendingPathComponent("hk365.json")
+}
+
 func cameraDevices() -> [AVCaptureDevice] {
     AVCaptureDevice.DiscoverySession(
         deviceTypes: [.external, .builtInWideAngleCamera],
@@ -127,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private lazy var remoteIdentity: CameraRemoteIdentity = {
         if let directory = settingsTestDirectory { return CameraRemoteIdentity(directory: directory.appendingPathComponent("remote")) }
         if let index = CommandLine.arguments.firstIndex(of: "--remote-server-test"), CommandLine.arguments.indices.contains(index + 1) { return CameraRemoteIdentity(directory: URL(fileURLWithPath: CommandLine.arguments[index + 1]).appendingPathComponent("remote")) }
+        if let directory = libraryTestDirectory { return CameraRemoteIdentity(directory: directory.appendingPathComponent("remote")) }
         return CameraRemoteIdentity(directory: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WireCamera/remote"))
     }()
     private var recordingSource: CameraRecordingSource? { liveSourceID.flatMap { recordingSources[$0] } }
@@ -171,13 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var savedModuleTesting = false
     private var selectedNetworkModule: CameraModuleNetworkDevice?
     private var networkModules: [CameraModuleNetworkDevice] = []
-    private lazy var moduleStore: CameraModuleStore = {
-        let arguments = CommandLine.arguments
-        if let index = arguments.firstIndex(of: "--module-store-path"), arguments.indices.contains(index + 1) {
-            return CameraModuleStore(fileURL: URL(fileURLWithPath: arguments[index + 1]))
-        }
-        return CameraModuleStore(fileURL: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WireCamera/modules.json"))
-    }()
+    private lazy var moduleStore = CameraModuleStore(fileURL: moduleStoreURL)
     private var moduleIdentity: CameraModuleIdentity?
     private var modulePreviewTestDirectory: URL?
     private var modulePreviewSample: CMSampleBuffer?
@@ -276,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             modulePreviewTestDirectory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             savedModuleTesting = true
         }
-        networkModules = moduleStore.devices
+        networkModules = moduleStore.devices.filter { !CameraModuleDiscovery.isHK365($0.deviceID) }
         updateNetworkPicker()
         updateRecordingControls()
         if let index = CommandLine.arguments.firstIndex(of: "--check-ui"),
@@ -802,7 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             var knownIdentifiers: [UUID] = []
             if let index = CommandLine.arguments.firstIndex(of: "--module-identifier"), CommandLine.arguments.indices.contains(index + 1),
                let identifier = UUID(uuidString: CommandLine.arguments[index + 1]) { knownIdentifiers.append(identifier) }
-            moduleConnection = CameraModuleConnection(knownIdentifiers: knownIdentifiers)
+            moduleConnection = CameraModuleConnection(knownIdentifiers: knownIdentifiers, hk365Store: HK365Store(fileURL: hk365StoreURL))
             moduleConnection?.onConfigured = { [weak self] identity in
                 self?.beginModuleConnection(identity)
             }
@@ -812,7 +819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let arguments = CommandLine.arguments
         var existingDeviceID: String?
         if let index = arguments.firstIndex(of: "--module-device-id"), arguments.indices.contains(index + 1) { existingDeviceID = arguments[index + 1] }
-        moduleConnection?.present(for: window, existingDeviceID: existingDeviceID, savedDevices: moduleStore.devices)
+        moduleConnection?.present(for: window, existingDeviceID: existingDeviceID, savedDevices: moduleStore.devices.filter { !CameraModuleDiscovery.isHK365($0.deviceID) })
     }
     @objc private func toggleMirror() {
         preview.setMirrored(mirror.state == .on)
@@ -828,6 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func registerNearbyModule(_ device: CameraModuleNetworkDevice, address: String? = nil) {
+        guard !CameraModuleDiscovery.isHK365(device.deviceID) else { return }
         discoveredModuleIDs.insert(device.deviceID)
         if let index = networkModules.firstIndex(where: { $0.deviceID == device.deviceID }) { networkModules[index] = device }
         else { networkModules.append(device) }
@@ -846,6 +854,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func beginModuleConnection(_ identity: CameraModuleIdentity) {
+        if CameraModuleDiscovery.isHK365(identity.deviceID) {
+            let error = NSError(domain: "WireCamera.HK365", code: 1, userInfo: [NSLocalizedDescriptionKey: "X8 仅支持本地配网和地址核对，未启用视频传输。"])
+            moduleConnection?.networkConnectionFinished(.failure(error))
+            showMessage("X8 未启用视频传输", error.localizedDescription, canRetry: false)
+            return
+        }
         moduleIdentity = identity
         moduleLastError = nil
         let device = CameraModuleNetworkDevice(deviceID: identity.deviceID, address: identity.address ?? "", port: 20190)
@@ -1517,6 +1531,9 @@ if CommandLine.arguments.contains("--diagnose") {
         print("  ID: \(device.uniqueID); formats: \(device.formats.count)")
     }
     print("Discovered \(cameras.count) camera(s).")
+    for device in HK365Store(fileURL: hk365StoreURL).devices {
+        print("Saved HK365 X8: \(device.deviceID) (\(device.address ?? "address unknown")) · local setup only")
+    }
 } else {
     if !CommandLine.arguments.contains("--check-ui"), !CommandLine.arguments.contains("--library-e2e"), !CommandLine.arguments.contains("--automatic-recording-e2e"),
        let identifier = Bundle.main.bundleIdentifier,
