@@ -117,7 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var moduleTestDirectory: URL?
     private var moduleConnection: CameraModuleConnection?
     private let moduleNetwork = CameraModuleNetwork()
-    private let localX8 = HK365LANLink()
+    private var localX8: HK365LiveFeed?
+    private var x8Feeds: [String: HK365LiveFeed] = [:]
     private lazy var x8Store = HK365Store(fileURL: hk365StoreURL)
     private var x8Active: Bool { selectedNetworkModule.map { CameraModuleDiscovery.isHK365($0.deviceID) } ?? false }
     private var x8Frames = 0
@@ -797,6 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                let identifier = UUID(uuidString: CommandLine.arguments[index + 1]) { knownIdentifiers.append(identifier) }
             moduleConnection = CameraModuleConnection(knownIdentifiers: knownIdentifiers, hk365Store: x8Store)
             moduleConnection?.allowsSavedPassword = allowX8Passwords
+            moduleConnection?.onSharingChanged = { [weak self] in self?.refreshX8Viewers() }
             moduleConnection?.onLocalPreview = { [weak self] id, address, code in
                 self?.startX8(id: id, address: address, password: code)
             }
@@ -857,8 +859,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func x8Feed(_ id: String) -> HK365LiveFeed {
+        if let feed = x8Feeds[id] { return feed }
+        let feed = HK365LiveFeed(id: id)
+        x8Feeds[id] = feed
+        return feed
+    }
+
+    private func leaveX8Preview() {
+        localX8?.leavePreview()
+        localX8 = nil
+    }
+
     private func stopNetworkPreview() {
-        localX8.stop()
+        leaveX8Preview()
         moduleNetwork.stop()
         if x8Active {
             x8Authenticated = false
@@ -904,23 +918,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
         }
+        let feed = x8Feed(id)
+        localX8 = feed
         let submitted = password != nil
         let form = submitted ? moduleConnection : nil
         let current = generation
         var lastReport = 0.0
         var previousFrames = 0
-        localX8.onStatus = { [weak self] state in
+        feed.onStatus = { [weak self] state in
             guard let self, self.generation == current else { return }
             if state == "authenticated" { self.x8Authenticated = true }
         }
-        localX8.onError = { [weak self] message in
+        feed.onError = { [weak self] message in
             guard let self, self.generation == current else { return }
             self.stopNetworkPreview()
             self.moduleLastError = message
             form?.networkConnectionFinished(.failure(HK365LANError(message)))
             self.showMessage("X8 连接中断", message)
         }
-        localX8.onVideo = { [weak self] sample in
+        feed.onVideo = { [weak self] sample in
             guard let self, self.generation == current, !self.previewSuspended, self.x8Authenticated,
                   let image = CMSampleBufferGetImageBuffer(sample) else { return }
             self.preview.enqueue(sample)
@@ -942,7 +958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         showMessage("正在连接 X8", "正在与 \(address) 建立本地会话…", canRetry: false)
-        localX8.open(address: address, deviceID: id, password: code)
+        feed.open(address: address, password: code, force: submitted && form?.usedSavedPassword != true)
     }
 
     private func beginModuleConnection(_ identity: CameraModuleIdentity) {
@@ -950,7 +966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             openSavedX8(identity.deviceID)
             return
         }
-        localX8.stop()
+        leaveX8Preview()
         moduleIdentity = identity
         moduleLastError = nil
         let device = CameraModuleNetworkDevice(deviceID: identity.deviceID, address: identity.address ?? "", port: 20190)
@@ -1039,6 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         stopNetworkPreview()
         moduleScanner.stop()
         remoteServer.stop()
+        x8Feeds.values.forEach { $0.stop() }
         remoteNetworks.values.forEach { $0.stop() }
         if let backgroundActivity { ProcessInfo.processInfo.endActivity(backgroundActivity) }
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
@@ -1085,7 +1102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let canStart = controlledSourceID == liveSourceID && liveSourceID != nil && !awaitingFrames && soundReady
         recordButton.isEnabled = !(source?.preparing ?? false) && !(source?.finishing ?? false) && !audioChanging && (active || canStart)
         recordButton.title = source?.finishing == true ? "正在保存…" : (active ? "停止录制" : "开始录制")
-        if x8Active && !isPlayback { recordButton.title = "仅本地预览"; recordButton.isEnabled = false }
+        if x8Active && !isPlayback { recordButton.title = "仅预览"; recordButton.isEnabled = false }
         if !active && controlledSourceID == liveSourceID && liveSourceID != nil && !soundReady && !awaitingFrames { recordButton.title = selectedNetworkModule == nil ? "摄像头声音未连接" : "正在连接声音…" }
         if let source {
             if active { recordingTime.stringValue = source.recovering ? source.elapsedText + " · 等待重连" : (source.startedAnySegment ? source.elapsedText : "准备录制…") }
@@ -1664,8 +1681,8 @@ extension AppDelegate {
         guard ProcessInfo.processInfo.environment["WIRECAMERA_X8_ISOLATED"] == "1" else { NSApp.terminate(nil); return }
         let arguments = CommandLine.arguments
         let mode = arguments.firstIndex(of: "--x8-password-mode").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "once"
-        guard ["once", "remember", "saved"].contains(mode) else { NSApp.terminate(nil); return }
-        allowX8Passwords = mode != "once"
+        guard ["once", "remember", "saved", "share"].contains(mode) else { NSApp.terminate(nil); return }
+        allowX8Passwords = mode == "saved"
         let start = Date()
         let duration = min(max(Double(ProcessInfo.processInfo.environment["WIRECAMERA_X8_TEST_SECONDS"] ?? "") ?? 10, 10), 75)
         var selected = false
@@ -1694,6 +1711,7 @@ extension AppDelegate {
                 self.picker.sendAction(self.picker.action, to: self.picker.target)
                 sheetsBeforeSettings = sheetCount
                 if mode != "saved" {
+                    self.allowX8Passwords = mode != "once"
                     self.showX8Settings()
                     let code = String(decoding: FileHandle.standardInput.readData(ofLength: 6), as: UTF8.self)
                     self.moduleConnection?.submitLocalTestPassword(code, mode: mode)
@@ -1702,7 +1720,7 @@ extension AppDelegate {
             let elapsed = self.modulePreviewStarted.map { Date().timeIntervalSince($0) } ?? 0
             let visible = self.window.isVisible && self.window.attachedSheet == nil && !self.preview.isHiddenOrHasHiddenAncestor
             let displaying = visible && !self.awaitingFrames && self.overlay.isHidden && self.preview.displayLayer.sampleBufferRenderer.status == .rendering && self.preview.displayedVideoRect.width > 0 && Date().timeIntervalSince(self.lastFrameAt) < 1
-            let relayed = self.remoteDevices().contains { $0.id.contains("HK-IOT") } || !self.remoteNetworks.isEmpty || self.liveSourceID != nil
+            let relayed = self.remoteDevices().contains { $0.id.hasPrefix("x8:") } || self.x8Feeds.values.contains { $0.phoneConnected } || !self.remoteNetworks.isEmpty || self.liveSourceID != nil
             if let closedAt {
                 guard Date().timeIntervalSince(closedAt) >= 0.7 else { return }
                 if resumedAt == nil {
@@ -1727,7 +1745,7 @@ extension AppDelegate {
                 "frames":self.x8Frames, "seconds":elapsed, "receiver":"WireCamera",
                 "width":self.latestVideoWidth, "height":self.latestVideoHeight, "displaying":displaying,
                 "recordingEnabled":self.recordButton.isEnabled, "exposedRemotely":relayed,
-                "authenticated":self.x8Authenticated, "counters":self.localX8.statistics,
+                "authenticated":self.x8Authenticated, "counters":self.localX8?.statistics ?? [:],
                 "sheetsBeforeSettings":sheetsBeforeSettings, "settingsOpened":sheetCount,
                 "usedSavedPassword":self.x8UsedSavedPassword,
                 "savedAfterFirstFrame":self.moduleConnection?.savedAfterFirstFrame == true,
@@ -2418,6 +2436,35 @@ extension AppDelegate {
         } catch { remoteState = error.localizedDescription; NSLog("Remote service setup failed: %@", error.localizedDescription); if showPanel { showRemoteAccess() } }
     }
 
+    private var sharedX8Devices: [(device: HK365Store.Device, credential: HK365PasswordStore)] {
+        guard x8Profile == nil, remoteIdentity.settings.enabled,
+              hk365StoreURL.standardizedFileURL == HK365Store.defaultDirectory.appendingPathComponent("hk365.json").standardizedFileURL else { return [] }
+        return x8Store.devices.compactMap { device in
+            guard let credential = HK365PasswordStore(deviceID: device.deviceID, address: device.address),
+                  (try? credential.sharedWithPhone()) == true else { return nil }
+            return (device, credential)
+        }
+    }
+
+    private func refreshX8Viewers() {
+        let wanted = remoteViewers.filter { $0.hasPrefix("x8:") }
+        let selected = wanted.isEmpty ? [] : sharedX8Devices.filter { wanted.contains($0.device.phoneID) }
+        for (deviceID, feed) in x8Feeds where feed.phoneConnected {
+            guard !selected.contains(where: { $0.device.deviceID == deviceID && $0.device.address == feed.phoneAddress }) else { continue }
+            feed.leavePhone()
+        }
+        for entry in selected {
+            let device = entry.device
+            guard let address = device.address else { continue }
+            let sourceID = device.phoneID
+            let feed = x8Feed(device.deviceID)
+            feed.watch(address: address, credential: entry.credential) { [weak self] data, kind in
+                guard let self, self.remoteViewers.contains(sourceID) else { return }
+                self.remoteServer.publish(data, kind: kind, sourceID: sourceID)
+            }
+        }
+    }
+
     private func remoteDevices() -> [CameraRemoteDevice] {
         var values: [String: CameraRemoteDevice] = [:]
         for entry in library.entries { values[entry.sourceID] = CameraRemoteDevice(id: entry.sourceID, name: entry.sourceName, online: false, recording: false) }
@@ -2429,10 +2476,17 @@ extension AppDelegate {
             let id = "usb:" + device.uniqueID
             values[id] = CameraRemoteDevice(id: id, name: device.localizedName, online: true, recording: recordingSources[id]?.isActive ?? false)
         }
+        let shared = sharedX8Devices
+        for entry in shared {
+            let id = entry.device.phoneID
+            let name = shared.count == 1 ? "X8" : "X8 · " + String(id.suffix(5))
+            values[id] = CameraRemoteDevice(id: id, name: name, online: true, recording: false)
+        }
         return values.values.sorted { $0.id < $1.id }
     }
 
     private func refreshRemoteFeeds() {
+        refreshX8Viewers()
         for id in Array(remoteNetworks.keys) where !remoteViewers.contains(id) || recordingSources[id]?.isActive == true {
             remoteNetworks.removeValue(forKey: id)?.stop()
         }

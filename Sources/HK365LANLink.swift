@@ -64,7 +64,13 @@ private final class HK365LANSocket {
                 }
             }
         }
-        guard written == data.count else { throw HK365LANError("无法通过本地网卡向 X8 发送连接请求。") }
+        guard written == data.count else {
+            let code = errno
+            if code == EPERM || code == EACCES {
+                throw HK365LANError("Mac 拒绝了连接，请检查 WireCamera 的本地网络权限（\(code)）。")
+            }
+            throw HK365LANError("无法向 X8 发送连接请求（\(code)）。")
+        }
     }
 
     func receive() -> (Data, UInt16)? {
@@ -91,12 +97,13 @@ final class HK365LANLink {
     var onStatus: ((String) -> Void)?
     var onError: ((String) -> Void)?
     var onVideo: ((CMSampleBuffer) -> Void)?
+    var onJPEG: ((Data) -> Void)?
     var onAudio: ((CMSampleBuffer) -> Void)?
     private(set) var statistics: [String:Int] = [:]
     private let queue = DispatchQueue(label: "camera.x8.direct", qos: .userInitiated)
     private let lock = NSLock()
     private var generation = 0
-    private var readyFrames: [CMSampleBuffer] = []
+    private var readyFrames: [(sample: CMSampleBuffer, jpeg: Data)] = []
     private var scheduled = false
     private var lastStream: (deviceID: String, ended: TimeInterval)?
 
@@ -121,11 +128,11 @@ final class HK365LANLink {
         }
     }
 
-    private func deliver(_ sample: CMSampleBuffer, _ token: Int) {
+    private func deliver(_ sample: CMSampleBuffer, jpeg: Data, _ token: Int) {
         lock.lock()
         guard generation == token else { lock.unlock(); return }
         if readyFrames.count >= 5 { readyFrames.removeFirst() }
-        readyFrames.append(sample)
+        readyFrames.append((sample, jpeg))
         let start = !scheduled
         scheduled = true
         lock.unlock()
@@ -143,13 +150,14 @@ final class HK365LANLink {
                 return
             }
             let now = ProcessInfo.processInfo.systemUptime
-            if let first = self.readyFrames.first, now - CMSampleBufferGetPresentationTimeStamp(first).seconds > 0.55 {
+            if let first = self.readyFrames.first, now - CMSampleBufferGetPresentationTimeStamp(first.sample).seconds > 0.55 {
                 self.readyFrames.removeFirst(self.readyFrames.count - 1)
             }
             let frame = self.readyFrames.removeFirst()
             let delay = self.readyFrames.count >= 3 ? 0.075 : 0.098
             self.lock.unlock()
-            self.onVideo?(frame)
+            self.onVideo?(frame.sample)
+            if self.active(token) { self.onJPEG?(frame.jpeg) }
             self.scheduleFrame(token, delay: delay)
         }
     }
@@ -315,7 +323,7 @@ final class HK365LANLink {
                     lastFrame = arrived
                     sequence += 1
                     publish(token) { $0.statistics["validJPEG", default: 0] += 1 }
-                    deliver(sample, token)
+                    deliver(sample, jpeg: jpeg, token)
                 }
             }
         }

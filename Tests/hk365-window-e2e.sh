@@ -13,8 +13,8 @@ import getpass, json, os, pathlib, re, shutil, subprocess, sys, tempfile
 root = pathlib.Path(sys.argv[1])
 app = pathlib.Path(sys.argv[3]) / 'Contents/MacOS/WireCamera'
 mode = sys.argv[4]
-if mode not in ('once', 'remember', 'saved'):
-    raise SystemExit('请选择 once、remember 或 saved')
+if mode not in ('once', 'remember', 'saved', 'share'):
+    raise SystemExit('请选择 once、remember、share 或 saved')
 if mode != 'once':
     stored = pathlib.Path.home() / 'Library/Application Support/WireCamera/hk365.json'
     assert json.loads(stored.read_bytes()) == json.loads(pathlib.Path(sys.argv[2]).read_bytes())
@@ -57,7 +57,7 @@ assert report['passed'] and report['frames']>=60 and report['seconds']>=10
 assert report['keychainError'] == 0
 assert report['passwordRemembered'] == (mode != 'once')
 assert report['usedSavedPassword'] == (mode == 'saved')
-assert report['savedAfterFirstFrame'] == (mode == 'remember')
+assert report['savedAfterFirstFrame'] == (mode in ('remember','share'))
 assert report['width'] > 0 and report['height'] > 0 and report['stopped']
 assert report['sheetsBeforeSettings'] == 0 and report['sheetsOnReopen'] == 0
 if mode == 'saved':

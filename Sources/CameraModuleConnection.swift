@@ -16,6 +16,8 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     private let devicePassword = WiFiPasswordField(frame: .zero)
     private let rememberPassword = NSButton(checkboxWithTitle: "记住相机密码", target: nil, action: nil)
     private let forgetPassword = NSButton(title: "忘记密码", target: nil, action: nil)
+    private let sharePhone = NSButton(checkboxWithTitle: "允许已配对的手机观看", target: nil, action: nil)
+    private var previouslyShared = false
     private var credential: HK365PasswordStore?
     private var pendingPassword: String?
     private var showSaveError = false
@@ -80,6 +82,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     private let knownIdentifiers: [UUID]
     var onConfigured: ((CameraModuleIdentity) -> Void)?
     var onLocalPreview: ((String, String, String) -> Void)?
+    var onSharingChanged: (() -> Void)?
     var onCancelNetwork: (() -> Void)?
     var onNetworkFound: ((CameraModuleNetworkDevice, String?) -> Void)?
 
@@ -159,6 +162,10 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         devicePassword.placeholderString = "6 位数字或 A–F"
         devicePassword.setAccessibilityLabel("X8 相机新密码")
         rememberPassword.toolTip = "首次出图后保存在本机钥匙串"
+        sharePhone.target = self
+        sharePhone.action = #selector(changeSharing)
+        rememberPassword.target = self
+        rememberPassword.action = #selector(changeRemembering)
         forgetPassword.target = self
         forgetPassword.action = #selector(removeSavedPassword)
         pairingNotice.font = .systemFont(ofSize: 12)
@@ -179,7 +186,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         cancelButton.target = self
         cancelButton.action = #selector(closePanel)
         cancelButton.keyEquivalent = "\u{1b}"
-        for view in [title, moduleLabel, modulePicker, scanButton, wifiLabel, wifiName, wifiRefresh, passwordLabel, password, ipLabel, ipAddress, findButton, devicePasswordLabel, devicePassword, rememberPassword, forgetPassword, pairingNotice, status, cancelButton, connectButton] {
+        for view in [title, moduleLabel, modulePicker, scanButton, wifiLabel, wifiName, wifiRefresh, passwordLabel, password, ipLabel, ipAddress, findButton, devicePasswordLabel, devicePassword, rememberPassword, forgetPassword, sharePhone, pairingNotice, status, cancelButton, connectButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -231,6 +238,9 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             rememberPassword.centerYAnchor.constraint(equalTo: wifiName.centerYAnchor),
             forgetPassword.leadingAnchor.constraint(equalTo: rememberPassword.leadingAnchor),
             forgetPassword.centerYAnchor.constraint(equalTo: wifiName.centerYAnchor),
+            sharePhone.leadingAnchor.constraint(equalTo: status.leadingAnchor),
+            sharePhone.centerYAnchor.constraint(equalTo: connectButton.centerYAnchor),
+            sharePhone.trailingAnchor.constraint(lessThanOrEqualTo: cancelButton.leadingAnchor, constant: -12),
             status.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             status.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
             status.topAnchor.constraint(equalTo: ipAddress.bottomAnchor, constant: 22),
@@ -266,6 +276,16 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         DispatchQueue.main.async { self.updateControls() }
     }
 
+    @objc private func changeSharing() {
+        if !rememberPassword.isHidden && sharePhone.state == .on { rememberPassword.state = .on }
+        updateControls()
+    }
+
+    @objc private func changeRemembering() {
+        if rememberPassword.state == .off { sharePhone.state = .off }
+        updateControls()
+    }
+
     private func updateControls() {
         modulePicker.isEnabled = !busy && hasDevices
         scanButton.isEnabled = !busy
@@ -292,6 +312,8 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         forgetPassword.isHidden = !savedLogin
         rememberPassword.isEnabled = !busy
         forgetPassword.isEnabled = !busy
+        sharePhone.isHidden = !localLogin || !allowsSavedPassword
+        sharePhone.isEnabled = !busy
         devicePassword.placeholderString = savedLogin ? "已保存，输入新密码可替换" : "6 位数字或 A–F"
         pairingNotice.isHidden = hk365ID == nil || configured || hk365Sent
         [wifiLabel, wifiName, wifiRefresh, passwordLabel, password].forEach { $0.isHidden = saved || candidate }
@@ -592,6 +614,8 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         keychainError = nil
         showSaveError = false
         hasSavedPassword = false
+        previouslyShared = false
+        sharePhone.state = .off
         rememberPassword.state = .off
         if savedHK365ID != nil || selectedCandidateIP != nil { ipAddress.stringValue = "" }
         selectedCandidateIP = nil
@@ -630,7 +654,11 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                 status.stringValue = "请核对相机编号和局域网地址。"
                 if allowsSavedPassword && onLocalPreview != nil {
                     credential = HK365PasswordStore(deviceID: device.deviceID, address: device.address)
-                    do { hasSavedPassword = try credential?.containsPassword() == true }
+                    do {
+                        hasSavedPassword = try credential?.containsPassword() == true
+                        previouslyShared = try credential?.sharedWithPhone() == true
+                        sharePhone.state = previouslyShared ? .on : .off
+                    }
                     catch { showKeychainError(error, action: "检查") }
                 }
             } else if let device = selectedNetworkCandidate {
@@ -743,6 +771,9 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         do {
             try credential.forget()
             hasSavedPassword = false
+            previouslyShared = false
+            sharePhone.state = .off
+            onSharingChanged?()
             rememberPassword.state = .off
             devicePassword.stringValue = ""
             status.stringValue = "已从本机钥匙串移除相机密码。"
@@ -771,6 +802,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                     return
                 }
                 usedSavedPassword = true
+                if previouslyShared != (sharePhone.state == .on) { pendingPassword = code }
             } else {
                 guard HK365Provisioning.validateDevicePassword(code) == nil else { return }
                 if allowsSavedPassword && (!forgetPassword.isHidden || rememberPassword.state == .on) { pendingPassword = code }
@@ -931,10 +963,11 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             if savedHK365ID == device.deviceID, let pendingPassword {
                 do {
                     guard let entry = HK365PasswordStore(deviceID: device.deviceID, address: device.address) else { throw CocoaError(.fileWriteInvalidFileName) }
-                    try entry.save(pendingPassword)
+                    try entry.save(pendingPassword, share: sharePhone.state == .on)
                     credential = entry
                     hasSavedPassword = true
                     savedAfterFirstFrame = true
+                    onSharingChanged?()
                 } catch {
                     showSaveError = true
                     showKeychainError(error, action: "保存")
@@ -960,6 +993,10 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func submitLocalTestPassword(_ code: String, mode: String) {
         guard awaitingLocalPassword, ProcessInfo.processInfo.environment["WIRECAMERA_X8_ISOLATED"] == "1" else { return }
+        if mode == "share" && sharePhone.state != .on {
+            guard !sharePhone.isHidden else { return }
+            sharePhone.performClick(nil)
+        }
         if mode == "remember" && !hasSavedPassword {
             guard !rememberPassword.isHidden else { return }
             rememberPassword.performClick(nil)
