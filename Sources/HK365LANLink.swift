@@ -93,15 +93,18 @@ final class HK365LANLink {
     var onVideo: ((CMSampleBuffer) -> Void)?
     var onAudio: ((CMSampleBuffer) -> Void)?
     private(set) var statistics: [String:Int] = [:]
-    private let queue = DispatchQueue(label: "camera.x8.direct")
+    private let queue = DispatchQueue(label: "camera.x8.direct", qos: .userInitiated)
     private let lock = NSLock()
     private var generation = 0
-    private var latestVideo: CMSampleBuffer?
+    private var readyFrames: [CMSampleBuffer] = []
+    private var scheduled = false
+    private var lastStream: (deviceID: String, ended: TimeInterval)?
 
     func stop() {
         lock.lock()
         generation += 1
-        latestVideo = nil
+        readyFrames.removeAll()
+        scheduled = false
         lock.unlock()
     }
 
@@ -121,16 +124,33 @@ final class HK365LANLink {
     private func deliver(_ sample: CMSampleBuffer, _ token: Int) {
         lock.lock()
         guard generation == token else { lock.unlock(); return }
-        let scheduled = latestVideo != nil
-        latestVideo = sample
+        if readyFrames.count >= 5 { readyFrames.removeFirst() }
+        readyFrames.append(sample)
+        let start = !scheduled
+        scheduled = true
         lock.unlock()
-        if scheduled { return }
-        publish(token) { link in
-            link.lock.lock()
-            let frame = link.latestVideo
-            link.latestVideo = nil
-            link.lock.unlock()
-            if let frame { link.onVideo?(frame) }
+        if start { scheduleFrame(token, delay: 0.12) }
+    }
+
+    private func scheduleFrame(_ token: Int, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.generation == token else { self.lock.unlock(); return }
+            guard !self.readyFrames.isEmpty else {
+                self.scheduled = false
+                self.lock.unlock()
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let first = self.readyFrames.first, now - CMSampleBufferGetPresentationTimeStamp(first).seconds > 0.55 {
+                self.readyFrames.removeFirst(self.readyFrames.count - 1)
+            }
+            let frame = self.readyFrames.removeFirst()
+            let delay = self.readyFrames.count >= 3 ? 0.075 : 0.098
+            self.lock.unlock()
+            self.onVideo?(frame)
+            self.scheduleFrame(token, delay: delay)
         }
     }
 
@@ -139,7 +159,7 @@ final class HK365LANLink {
         lock.lock()
         let token = generation
         lock.unlock()
-        statistics.removeAll()
+        statistics = ["corruptJPEG": 0, "validJPEG": 0]
         queue.async {
             do { try self.run(address, deviceID, password, token) }
             catch { self.publish(token) { $0.onError?(error.localizedDescription) } }
@@ -149,6 +169,13 @@ final class HK365LANLink {
     private func run(_ address: String, _ id: String, _ password: String?, _ token: Int) throws {
         guard active(token) else { return }
         if let password, HK365Provisioning.validateDevicePassword(password) != nil { throw HK365LANError("相机密码格式错误。") }
+        if let lastStream, lastStream.deviceID == id {
+            while ProcessInfo.processInfo.systemUptime - lastStream.ended < 9 {
+                guard active(token) else { return }
+                usleep(50_000)
+            }
+        }
+        guard active(token) else { return }
         let codec = try HK365LANProtocol(deviceID: id)
         let socket = try HK365LANSocket(address)
         let request = try codec.portRequest()
@@ -195,6 +222,7 @@ final class HK365LANLink {
             try socket.send(Data([11, 0, 0]))
             publish(token) { $0.onStatus?("peerConfirmed") }
             if let password, active(token) {
+                defer { lastStream = (id, ProcessInfo.processInfo.systemUptime) }
                 try stream(socket, codec, password.uppercased(), token)
             }
             return
@@ -252,7 +280,8 @@ final class HK365LANLink {
             if packet.first == 11 && packet.count == 3 { peerReady = true; try socket.send(Data([12])); continue }
             if packet == Data([12]) { peerReady = true; continue }
             guard loginSent else { continue }
-            guard let (channel, blob) = try receiver.accept(packet, at: now, acknowledge: socket.send) else { continue }
+            let arrived = ProcessInfo.processInfo.systemUptime
+            guard let (channel, message, blob) = try receiver.accept(packet, at: arrived, acknowledge: socket.send) else { continue }
             guard channel == 0 || (authenticated && channel == 1) else { continue }
             let bytes = try codec.message(blob)
             let name = "channel\(channel)"
@@ -271,12 +300,21 @@ final class HK365LANLink {
                     nextVideoRequest = .infinity
                 }
             } else if authenticated && channel == 1 && videoRequest != nil {
-                for jpeg in try receiver.images(bytes) {
-                    let frame = CameraModuleVideoFrame(format: 4, channel: 0, sequence: sequence, timestamp: UInt64(now * 1000), isKeyframe: true, source: 0, offset: 0, payload: jpeg)
-                    guard let sample = try? decoder.imageSample(frame) else { continue }
+                let images = try receiver.images(bytes, message: message, at: arrived)
+                if !images.isEmpty {
+                    let counts = ["reordered": receiver.reordered, "skipped": receiver.skipped, "invalid": receiver.invalid, "headers": receiver.headers]
+                    publish(token) { $0.statistics.merge(counts) { _, new in new } }
+                }
+                for jpeg in images {
+                    let frame = CameraModuleVideoFrame(format: 4, channel: 0, sequence: sequence, timestamp: UInt64(arrived * 1000), isKeyframe: true, source: 0, offset: 0, payload: jpeg)
+                    guard let sample = try? decoder.imageSample(frame) else {
+                        publish(token) { $0.statistics["corruptJPEG", default: 0] += 1 }
+                        continue
+                    }
                     nextVideoRequest = .infinity
-                    lastFrame = now
+                    lastFrame = arrived
                     sequence += 1
+                    publish(token) { $0.statistics["validJPEG", default: 0] += 1 }
                     deliver(sample, token)
                 }
             }

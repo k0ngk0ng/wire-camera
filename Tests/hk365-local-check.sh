@@ -18,6 +18,7 @@ text = subprocess.check_output([binary,'--diagnose','--module-store-path',out/'m
 checks = {
     'no_vendor_components': not any(p.suffix in ('.apk','.so','.py','.jar','.pcap') or p.name == 'emulator' for p in files),
     'no_vendor_runtime': all(value not in contents for value in forbidden),
+    'no_router_prompt': all(value.encode() not in contents for value in ('已在路由器上禁止', '请先确认路由器', '访问外网', '路由器中的')),
     'direct_lan_only': f'Saved HK365 X8: {did} (192.168.1.120) · direct LAN' in text,
     'no_ha10_entry': not (out/'modules.json').exists()
 }

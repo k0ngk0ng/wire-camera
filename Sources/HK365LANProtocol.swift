@@ -164,7 +164,14 @@ struct HK365LANReceiver {
     private var seen: Set<UInt16> = []
     private var base: UInt16 = 0
     private var received: UInt32 = 0
+    private var pending: [UInt16: (bytes: Data, arrived: TimeInterval)] = [:]
+    private var nextMessage: UInt16?
+    private var remaining = 0
     private var media = Data()
+    private(set) var reordered = 0
+    private(set) var skipped = 0
+    private(set) var invalid = 0
+    private(set) var headers = 0
 
     mutating func statistics() -> Data {
         var packet = Data([13])
@@ -175,7 +182,7 @@ struct HK365LANReceiver {
         return packet
     }
 
-    mutating func accept(_ packet: Data, at now: TimeInterval, acknowledge: (Data) throws -> Void) throws -> (UInt8, Data)? {
+    mutating func accept(_ packet: Data, at now: TimeInterval, acknowledge: (Data) throws -> Void) throws -> (UInt8, UInt16, Data)? {
         guard packet.count > 13, packet[0] == 13, packet[3] < 8 else { return nil }
         let serial = try packet.x8Value(UInt16.self, at: 1).bigEndian
         let channel = packet[3]
@@ -185,7 +192,11 @@ struct HK365LANReceiver {
         let total = Int(try packet.x8Value(UInt16.self, at: 11).bigEndian)
         guard (1...512).contains(total), index < total, length >= 9, length <= 2056, packet.count == length + 5 else { return nil }
         let distance = serial &- base
-        let fresh = distance < 2048 && seen.insert(serial).inserted
+        if (2048..<32768).contains(distance) {
+            base = serial &- 1024
+            seen = seen.filter { $0 &- base <= 1024 }
+        }
+        let fresh = distance < 32768 && seen.insert(serial).inserted
         while seen.remove(base) != nil { base &+= 1 }
         var ack = Data([13])
         for value in [base, 0x0800, message, serial, UInt16(length - 8)] {
@@ -194,10 +205,13 @@ struct HK365LANReceiver {
         try acknowledge(ack)
         guard fresh else { return nil }
         received &+= UInt32(length - 8)
-        groups = groups.filter { now - $0.value.created < 3 }
+        if total == 1 { return (channel, message, Data(packet.dropFirst(13))) }
         let key = UInt32(channel) << 16 | UInt32(message)
         if groups[key] == nil {
-            guard groups.count < 12 else { return nil }
+            groups = groups.filter { now - $0.value.created < 1.5 }
+            if groups.count >= 48, let oldest = groups.min(by: { $0.value.created < $1.value.created }) {
+                groups.removeValue(forKey: oldest.key)
+            }
             groups[key] = Fragments(count: total, created: now)
         }
         guard groups[key]?.count == total else { groups.removeValue(forKey: key); return nil }
@@ -213,30 +227,58 @@ struct HK365LANReceiver {
             guard let bytes = completed.pieces[i] else { return nil }
             body.append(bytes)
         }
-        return (channel, body)
+        return (channel, message, body)
     }
 
-    mutating func images(_ bytes: Data) throws -> [Data] {
-        guard media.count + bytes.count < 4_194_304 else { media.removeAll(); throw HK365LANError("X8 单帧过大。") }
-        media.append(bytes)
+    mutating func images(_ bytes: Data, message: UInt16, at now: TimeInterval) throws -> [Data] {
+        guard !bytes.isEmpty, bytes.count <= 65_536 else { return [] }
+        var next = nextMessage ?? (message < 16 ? 0 : message)
+        let ahead = message &- next
+        guard ahead < 32768, pending[message] == nil else { return [] }
+        if ahead != 0 { reordered += 1 }
+        pending[message] = (bytes, now)
         var result: [Data] = []
-        let marker = Data([0x55, 0xaa, 0x15, 0xa8])
-        while media.count >= 32 {
-            guard let start = media.range(of: marker)?.lowerBound else {
-                media = Data(media.suffix(3))
-                break
+        while !pending.isEmpty {
+            if let block = pending.removeValue(forKey: next) {
+                next &+= 1
+                if let jpeg = try appendBlock(block.bytes) { result.append(jpeg) }
+                continue
             }
-            if start != media.startIndex { media = Data(media[start...]) }
-            if media.count < 32 { break }
-            let count = Int(try media.x8Value(UInt32.self, at: 16).littleEndian)
-            guard count <= 2_097_152 else { media = Data(media.dropFirst(4)); continue }
-            guard media.count >= count + 32 else { break }
-            let frame = media.subdata(in: 32..<(32 + count))
-            media = Data(media.dropFirst(count + 32))
-            if frame.starts(with: [0xff, 0xd8, 0xff]), let end = frame.range(of: Data([0xff, 0xd9]), options: .backwards) {
-                result.append(Data(frame[..<end.upperBound]))
-            }
+            guard pending.count >= 48 || pending.values.contains(where: { now - $0.arrived >= 0.35 }),
+                  let closest = pending.keys.min(by: { $0 &- next < $1 &- next }) else { break }
+            skipped += Int(closest &- next)
+            media.removeAll(keepingCapacity: true)
+            remaining = 0
+            next = closest
         }
+        nextMessage = next
         return result
+    }
+
+    private mutating func appendBlock(_ bytes: Data) throws -> Data? {
+        if bytes.count == 32 && bytes.starts(with: [0x55, 0xaa, 0x15, 0xa8]) {
+            headers += 1
+            if remaining > 0 { invalid += 1 }
+            media.removeAll(keepingCapacity: true)
+            let count = Int(try bytes.x8Value(UInt32.self, at: 16).littleEndian)
+            remaining = (4...2_097_152).contains(count) ? count : 0
+            return nil
+        }
+        guard remaining > 0 else { return nil }
+        guard bytes.count <= remaining, !media.isEmpty || bytes.starts(with: [0xff,0xd8,0xff]) else {
+            invalid += 1
+            remaining = 0
+            media.removeAll(keepingCapacity: true)
+            return nil
+        }
+        media.append(bytes)
+        remaining -= bytes.count
+        guard remaining == 0 else { return nil }
+        defer { media.removeAll(keepingCapacity: true) }
+        guard let end = media.suffix(5).range(of: Data([0xff,0xd9]), options: .backwards) else {
+            invalid += 1
+            return nil
+        }
+        return Data(media[..<end.upperBound])
     }
 }

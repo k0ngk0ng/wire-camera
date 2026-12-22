@@ -5,6 +5,7 @@ import CoreWLAN
 
 final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 470), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    private let heading = NSTextField(labelWithString: "连接摄像头模块")
     private let modulePicker = NSPopUpButton(frame: .zero, pullsDown: false)
     private let scanButton = NSButton(title: "重新扫描", target: nil, action: nil)
     private let wifiName = NSComboBox()
@@ -25,7 +26,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     var allowsSavedPassword = true
     private let devicePasswordLabel = NSTextField(labelWithString: "X8 相机新密码")
     private let pairingNotice = NSTextField(wrappingLabelWithString: "蓝牙配网消息含明文密码，请在可信环境中操作。")
-    private let isolation = NSButton(checkboxWithTitle: "已在路由器上禁止 X8 访问外网", target: nil, action: nil)
     private let ipAddress = NSTextField()
     private let findButton = NSButton(title: "查找", target: nil, action: nil)
     private lazy var findBeforePassword = findButton.trailingAnchor.constraint(equalTo: devicePassword.leadingAnchor, constant: -18)
@@ -93,6 +93,8 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func present(for parent: NSWindow, existingDeviceID: String? = nil, savedDevices: [CameraModuleNetworkDevice] = [], listenOnly: Bool = false, localDeviceID: String? = nil) {
         presented = true
+        panel.title = localDeviceID == nil ? "添加摄像头" : "X8 设置"
+        heading.stringValue = localDeviceID == nil ? "连接摄像头模块" : "X8 设置"
         for device in savedDevices {
             manualAddresses[device.deviceID] = device.address
             if let index = networkModules.firstIndex(where: { $0.deviceID == device.deviceID }) { networkModules[index] = device }
@@ -128,7 +130,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         panel.isReleasedWhenClosed = false
         panel.appearance = NSAppearance(named: .darkAqua)
         guard let root = panel.contentView else { return }
-        let title = NSTextField(labelWithString: "连接摄像头模块")
+        let title = heading
         title.font = .systemFont(ofSize: 20, weight: .semibold)
         let moduleLabel = NSTextField(labelWithString: "摄像头")
         let ipLabel = NSTextField(labelWithString: "IP 地址")
@@ -161,8 +163,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         forgetPassword.action = #selector(removeSavedPassword)
         pairingNotice.font = .systemFont(ofSize: 12)
         pairingNotice.textColor = .systemOrange
-        isolation.target = self
-        isolation.action = #selector(confirmIsolation)
         ipAddress.delegate = self
         ipAddress.placeholderString = "例如 192.168.1.100"
         ipAddress.setAccessibilityLabel("摄像头 IP 地址")
@@ -179,7 +179,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         cancelButton.target = self
         cancelButton.action = #selector(closePanel)
         cancelButton.keyEquivalent = "\u{1b}"
-        for view in [title, moduleLabel, modulePicker, scanButton, wifiLabel, wifiName, wifiRefresh, passwordLabel, password, ipLabel, ipAddress, findButton, devicePasswordLabel, devicePassword, rememberPassword, forgetPassword, pairingNotice, isolation, status, cancelButton, connectButton] {
+        for view in [title, moduleLabel, modulePicker, scanButton, wifiLabel, wifiName, wifiRefresh, passwordLabel, password, ipLabel, ipAddress, findButton, devicePasswordLabel, devicePassword, rememberPassword, forgetPassword, pairingNotice, status, cancelButton, connectButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -237,8 +237,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             pairingNotice.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 8),
             pairingNotice.leadingAnchor.constraint(equalTo: status.leadingAnchor),
             pairingNotice.trailingAnchor.constraint(equalTo: status.trailingAnchor),
-            isolation.leadingAnchor.constraint(equalTo: status.leadingAnchor),
-            isolation.centerYAnchor.constraint(equalTo: connectButton.centerYAnchor),
             connectButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
             connectButton.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -24),
             cancelButton.trailingAnchor.constraint(equalTo: connectButton.leadingAnchor, constant: -12),
@@ -250,18 +248,10 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     private var configurationError: String? {
         CameraModuleProtocol.validateCredentials(ssid: wifiName.stringValue, password: password.stringValue)
             ?? (hk365ID == nil ? nil : HK365Provisioning.validateDevicePassword(devicePassword.stringValue))
-            ?? (hk365ID != nil && isolation.state != .on ? "请先确认路由器已阻止相机访问外网。" : nil)
-    }
-
-    @objc private func confirmIsolation() {
-        if ready { status.stringValue = configurationError ?? "蓝牙已连接，可以发送 Wi-Fi 配置。" }
-        updateControls()
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        if notification.object as? NSComboBox === wifiName { isolation.state = .off }
         if notification.object as? NSTextField === ipAddress {
-            isolation.state = .off
             if savedHK365ID != nil && !busy { status.stringValue = "核对后将保存可达的局域网地址。" }
             updateControls()
             return
@@ -273,7 +263,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         updateControls()
     }
     func comboBoxSelectionDidChange(_ notification: Notification) {
-        isolation.state = .off
         DispatchQueue.main.async { self.updateControls() }
     }
 
@@ -298,22 +287,20 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         devicePasswordLabel.stringValue = localLogin ? "X8 相机密码" : "X8 相机新密码"
         devicePassword.setAccessibilityLabel(devicePasswordLabel.stringValue)
         devicePasswordLabel.isHidden = devicePassword.isHidden
-        rememberPassword.isHidden = !localLogin || credential == nil || hasSavedPassword
-        forgetPassword.isHidden = !localLogin || !hasSavedPassword
+        let savedLogin = localLogin && hasSavedPassword && credential?.matches(address ?? "") == true
+        rememberPassword.isHidden = !localLogin || !allowsSavedPassword || savedLogin
+        forgetPassword.isHidden = !savedLogin
         rememberPassword.isEnabled = !busy
         forgetPassword.isEnabled = !busy
-        let savedLogin = localLogin && hasSavedPassword && credential?.matches(address ?? "") == true
         devicePassword.placeholderString = savedLogin ? "已保存，输入新密码可替换" : "6 位数字或 A–F"
         pairingNotice.isHidden = hk365ID == nil || configured || hk365Sent
-        isolation.isHidden = pairingNotice.isHidden && !localLogin
-        isolation.isEnabled = !busy && (ready || localLogin)
         [wifiLabel, wifiName, wifiRefresh, passwordLabel, password].forEach { $0.isHidden = saved || candidate }
         findBeforePassword.isActive = hk365ID != nil
         localPasswordPosition.forEach { $0.isActive = localLogin }
         if localLogin {
             connectButton.title = busy ? "连接中…" : "打开本地画面"
             let valid = devicePassword.stringValue.isEmpty ? savedLogin : HK365Provisioning.validateDevicePassword(devicePassword.stringValue) == nil
-            connectButton.isEnabled = !busy && !configured && isolation.state == .on && address != nil && valid
+            connectButton.isEnabled = !busy && !configured && address != nil && valid
             return
         }
         connectButton.isEnabled = !busy && !configured && (selectedNetworkCandidate != nil || configuredIdentity != nil || (ready && configurationError == nil))
@@ -345,7 +332,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                 self.wifiName.removeAllItems()
                 self.wifiName.addItems(withObjectValues: names)
                 self.wifiName.stringValue = previous.isEmpty ? (connected.flatMap { names.contains($0) ? $0 : nil } ?? names.first ?? "") : previous
-                if previous != self.wifiName.stringValue { self.isolation.state = .off }
                 self.updateControls()
             }
         }
@@ -431,7 +417,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                     self.status.stringValue = "地址可达，已保存。连接前会再次核对设备编号。"
                 } catch { self.status.stringValue = "地址可达，但未能保存。请检查存储目录。" }
             } else {
-                self.status.stringValue = "地址未响应，请核对路由器中的 X8 地址。"
+                self.status.stringValue = "地址未响应，请检查 X8 的 IP 地址。"
             }
             self.updateControls()
         }
@@ -601,7 +587,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     }
 
     private func resetBluetoothConfiguration() {
-        isolation.state = .off
         credential = nil
         pendingPassword = nil
         keychainError = nil
@@ -644,12 +629,9 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                 ipAddress.stringValue = device.address ?? ""
                 status.stringValue = "请核对相机编号和局域网地址。"
                 if allowsSavedPassword && onLocalPreview != nil {
-                    let primary = HK365Store(fileURL: HK365Store.defaultDirectory.appendingPathComponent("hk365.json"))
-                    if primary.devices.contains(where: { $0.deviceID == device.deviceID && $0.address == device.address }) {
-                        credential = HK365PasswordStore(deviceID: device.deviceID, address: device.address)
-                        do { hasSavedPassword = try credential?.containsPassword() == true }
-                        catch { showKeychainError(error, action: "检查") }
-                    }
+                    credential = HK365PasswordStore(deviceID: device.deviceID, address: device.address)
+                    do { hasSavedPassword = try credential?.containsPassword() == true }
+                    catch { showKeychainError(error, action: "检查") }
                 }
             } else if let device = selectedNetworkCandidate {
                 status.stringValue = "可连接摄像头模块 · \(device.address)"
@@ -762,7 +744,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             try credential.forget()
             hasSavedPassword = false
             rememberPassword.state = .off
-            isolation.state = .off
             devicePassword.stringValue = ""
             status.stringValue = "已从本机钥匙串移除相机密码。"
             updateControls()
@@ -775,7 +756,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
     @objc private func connectWiFi() {
         guard !busy, !configured else { return }
         if let id = savedHK365ID {
-            guard let onLocalPreview, isolation.state == .on,
+            guard let onLocalPreview,
                   let address = HK365Store.privateAddress(ipAddress.stringValue) else { return }
             var code = devicePassword.stringValue
             pendingPassword = nil
@@ -792,7 +773,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
                 usedSavedPassword = true
             } else {
                 guard HK365Provisioning.validateDevicePassword(code) == nil else { return }
-                if credential != nil && (hasSavedPassword || rememberPassword.state == .on) { pendingPassword = code }
+                if allowsSavedPassword && (!forgetPassword.isHidden || rememberPassword.state == .on) { pendingPassword = code }
             }
             devicePassword.stringValue = ""
             localPeer.stop()
@@ -918,7 +899,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             modules.removeAll { $0.identifier == previous?.identifier }
             rebuildModulePicker(selecting: "hk365:\(id)")
             selectModule()
-            status.stringValue = confirmed ? "X8 已连接 Wi-Fi。可核对路由器中的地址。" : "X8 配置已发送，联网待确认。请核对路由器中的新设备地址。"
+            status.stringValue = confirmed ? "X8 已连接 Wi-Fi。请输入相机的 IP 地址。" : "X8 配置已发送，联网待确认。请输入相机的 IP 地址。"
         } catch {
             status.stringValue = "X8 配置已发送，但未能保存设备编号。"
         }
@@ -947,9 +928,11 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
         case .success(let device):
             configured = true
             status.stringValue = "Wi-Fi 已连接 · \(device.address)"
-            if savedHK365ID == device.deviceID, let credential, let pendingPassword {
+            if savedHK365ID == device.deviceID, let pendingPassword {
                 do {
-                    try credential.save(pendingPassword)
+                    guard let entry = HK365PasswordStore(deviceID: device.deviceID, address: device.address) else { throw CocoaError(.fileWriteInvalidFileName) }
+                    try entry.save(pendingPassword)
+                    credential = entry
                     hasSavedPassword = true
                     savedAfterFirstFrame = true
                 } catch {
@@ -960,7 +943,6 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             }
         case .failure(let error):
             configured = false
-            if savedHK365ID != nil { isolation.state = .off }
             status.stringValue = error.localizedDescription
         }
         updateControls()
@@ -973,7 +955,7 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
 
     var awaitingLocalPassword: Bool {
         savedHK365ID != nil && panel.isVisible && !busy && devicePassword.isEnabled && !devicePassword.isHidden &&
-            devicePassword.stringValue.isEmpty && isolation.state == .off && !connectButton.isEnabled
+            devicePassword.stringValue.isEmpty
     }
 
     func submitLocalTestPassword(_ code: String, mode: String) {
@@ -983,11 +965,9 @@ final class CameraModuleConnection: NSObject, CBCentralManagerDelegate, CBPeriph
             rememberPassword.performClick(nil)
             guard rememberPassword.state == .on else { return }
         }
-        if mode == "saved" && (!hasSavedPassword || !code.isEmpty) { return }
         devicePassword.stringValue = code
         controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: devicePassword))
-        guard !connectButton.isEnabled, isolation.state == .off else { return }
-        isolation.performClick(nil)
+        guard connectButton.isEnabled else { return }
         connectButton.performClick(nil)
     }
 

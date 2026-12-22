@@ -114,7 +114,6 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
               let wifi = views.compactMap({ $0 as? NSComboBox }).first,
               let password = views.first(where: { $0.accessibilityLabel() == "Wi-Fi 密码" }) as? NSSecureTextField,
               let device = views.first(where: { $0.accessibilityLabel() == "X8 相机新密码" }) as? NSSecureTextField,
-              let isolation = views.compactMap({ $0 as? NSButton }).first(where: { $0.title.contains("禁止 X8 访问外网") }),
               let button = views.compactMap({ $0 as? NSButton }).first(where: { $0.title == "连接 Wi-Fi" }) else { return }
         let changed = { (field: NSTextField) in self.connection.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field)) }
         wifi.stringValue = "WireCamera-E2E"
@@ -124,12 +123,10 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
         let emptyRejected = !button.isEnabled
         device.stringValue = "ABC321"
         changed(device)
-        let blocked = !button.isEnabled && isolation.state == .off
-        isolation.performClick(nil)
         let enabled = button.isEnabled
         wifi.stringValue = "WireCamera-Other"
         changed(wifi)
-        let reset = !button.isEnabled && isolation.state == .off
+        let validAfterChange = button.isEnabled
         wifi.stringValue = ""
         changed(wifi)
         let checks = [
@@ -137,8 +134,8 @@ final class CameraHK365E2E: NSObject, NSApplicationDelegate {
             "masked_passwords": !device.isHidden && device.isEnabled && password.isEnabled,
             "empty_device_password_rejected": emptyRejected,
             "valid_credentials_enabled": enabled,
-            "isolation_confirmation_required": blocked,
-            "network_change_clears_confirmation": reset,
+            "no_router_prompt": !views.compactMap { $0 as? NSButton }.contains { $0.title.contains("外网") || $0.title.contains("路由器") },
+            "valid_after_network_change": validAfterChange,
             "empty_wifi_rejected": !button.isEnabled,
             "no_configuration_written": connection.writes == 0
         ]

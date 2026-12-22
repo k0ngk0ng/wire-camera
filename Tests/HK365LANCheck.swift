@@ -18,6 +18,10 @@ struct HK365LANCheck {
         var sound = 0
         var sizes = Set<String>()
         var motion = false
+        var grayTails = 0
+        var longestGap = 0.0
+        var shortestGap = 60.0
+        var previousFrame: Date?
         var lastSnapshot: [UInt8] = []
         var firstVideo: Date?
         var duration: TimeInterval = 0
@@ -37,18 +41,29 @@ struct HK365LANCheck {
             let height = CVPixelBufferGetHeight(image)
             sizes.insert("\(width)x\(height)")
             frames += 1
+            if let previousFrame {
+                let delta = Date().timeIntervalSince(previousFrame)
+                longestGap = max(longestGap, delta)
+                shortestGap = min(shortestGap, delta)
+            }
+            previousFrame = Date()
             if firstVideo == nil { firstVideo = Date() }
             duration = Date().timeIntervalSince(firstVideo!)
             if CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess {
                 defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
                 if let base = CVPixelBufferGetBaseAddress(image)?.assumingMemoryBound(to: UInt8.self) {
                     let stride = CVPixelBufferGetBytesPerRow(image)
+                    let uniformGray = (0..<64).allSatisfy { point in
+                        let offset = (height - 1 - point % 16) * stride + (point * 97 % width) * 4
+                        return (0..<3).allSatisfy { (126...130).contains(base[offset + $0]) }
+                    }
+                    if uniformGray { grayTails += 1 }
                     let snapshot = (0..<32).map { base[($0 * 17 % height) * stride + ($0 * 31 % width) * 4] }
                     if !lastSnapshot.isEmpty && lastSnapshot != snapshot { motion = true }
                     lastSnapshot = snapshot
                 }
             }
-            if frames >= 30 && duration >= 6 { done = true }
+            if frames >= 60 && duration >= 12 { done = true }
         }
         link.onAudio = { sample in sound += CMSampleBufferGetNumSamples(sample) }
         link.open(address: address, deviceID: saved.deviceID, password: code)
@@ -62,6 +77,9 @@ struct HK365LANCheck {
             checks["cameraAcceptedPassword"] = statuses.contains("authenticated")
             checks["sustainedDecodedVideo"] = frames >= 30 && duration >= 6 && motion
             checks["singleLogin"] = link.statistics["loginRequests"] == 1 && link.statistics["videoRequests"] == 1
+            checks["noGrayTails"] = grayTails == 0
+            checks["completeJPEG"] = link.statistics["corruptJPEG"] == 0
+            checks["pacedFrames"] = shortestGap >= 0.045
         } else {
             checks["noLoginOrVideo"] = link.statistics["loginRequests"] == nil && frames == 0
         }
@@ -69,6 +87,7 @@ struct HK365LANCheck {
         let result: [String: Any] = [
             "mode": handshakeOnly ? "local_handshake" : "isolated_x8", "passed": passed, "checks": checks,
             "videoFrames": frames, "videoSeconds": duration, "sizes": sizes.sorted(), "audioSamples": sound,
+            "grayTails": grayTails, "longestGap": longestGap, "shortestGap": shortestGap,
             "states": statuses, "errors": errors, "counters": link.statistics, "time": ISO8601DateFormatter().string(from: Date())
         ]
         let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .prettyPrinted])

@@ -58,7 +58,11 @@ assert report['keychainError'] == 0
 assert report['passwordRemembered'] == (mode != 'once')
 assert report['usedSavedPassword'] == (mode == 'saved')
 assert report['savedAfterFirstFrame'] == (mode == 'remember')
-assert report['width'] > 0 and report['height'] > 0 and report['stopped'] and report['requiresNewLogin']
+assert report['width'] > 0 and report['height'] > 0 and report['stopped']
+assert report['sheetsBeforeSettings'] == 0 and report['sheetsOnReopen'] == 0
+if mode == 'saved':
+    assert report['settingsOpened'] == 0 and report['reopenedWithoutPrompt']
+    assert report['counters']['corruptJPEG'] == 0 and report['counters']['validJPEG'] >= report['frames']
 assert report['counters']['loginRequests']==1 and report['counters']['videoRequests']==1
 assert report['counters'].get('videoRetries',0)<=2
 assert report['receiver']=='WireCamera' and report['displaying'] and report['authenticated']

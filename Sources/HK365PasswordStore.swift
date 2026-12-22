@@ -3,10 +3,12 @@ import Security
 
 struct HK365PasswordStore {
     private let deviceID: String
-    private let address: String?
+    private let address: String
 
     init?(deviceID: String, address: String?) {
-        guard CameraModuleDiscovery.isHK365(deviceID) else { return nil }
+        guard CameraModuleDiscovery.isHK365(deviceID), let address, HK365Store.privateAddress(address) == address else { return nil }
+        let primary = HK365Store(fileURL: HK365Store.defaultDirectory.appendingPathComponent("hk365.json"))
+        guard primary.devices.contains(where: { $0.deviceID == deviceID && $0.address == address }) else { return nil }
         self.deviceID = deviceID
         self.address = address
     }
@@ -15,7 +17,7 @@ struct HK365PasswordStore {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.wirecamera.viewer.hk365.camera",
-            kSecAttrAccount as String: deviceID,
+            kSecAttrAccount as String: deviceID + "@" + address,
             kSecAttrSynchronizable as String: false
         ]
     }
@@ -54,7 +56,7 @@ struct HK365PasswordStore {
     func save(_ password: String) throws {
         guard HK365Provisioning.validateDevicePassword(password) == nil else { throw CocoaError(.fileWriteUnknown) }
         let values: [String: Any] = [
-            kSecAttrLabel as String: "WireCamera · X8 · " + String(deviceID.suffix(5)),
+            kSecAttrLabel as String: "WireCamera · X8 · " + address,
             kSecValueData as String: Data(password.uppercased().utf8)
         ]
         let item = query.merging(values) { _, new in new }
