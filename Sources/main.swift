@@ -18,7 +18,7 @@ private var moduleStoreURL: URL {
     if let index = arguments.firstIndex(of: "--module-store-path"), arguments.indices.contains(index + 1) {
         return URL(fileURLWithPath: arguments[index + 1])
     }
-    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WireCamera/modules.json")
+    return HK365Store.defaultDirectory.appendingPathComponent("modules.json")
 }
 
 private var hk365StoreURL: URL {
@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var x8Active: Bool { selectedNetworkModule.map { CameraModuleDiscovery.isHK365($0.deviceID) } ?? false }
     private var x8Frames = 0
     private var x8Authenticated = false
+    private var allowX8Passwords = true
     private let moduleScanner = CameraModuleNetwork()
     private var discoveredModuleIDs: Set<String> = []
     private var discoveryTesting = false
@@ -783,6 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if let index = CommandLine.arguments.firstIndex(of: "--module-identifier"), CommandLine.arguments.indices.contains(index + 1),
                let identifier = UUID(uuidString: CommandLine.arguments[index + 1]) { knownIdentifiers.append(identifier) }
             moduleConnection = CameraModuleConnection(knownIdentifiers: knownIdentifiers, hk365Store: x8Store)
+            moduleConnection?.allowsSavedPassword = allowX8Passwords
             moduleConnection?.onLocalPreview = { [weak self] id, address, code in
                 self?.startX8(id: id, address: address, password: code)
             }
@@ -1614,6 +1616,10 @@ if CommandLine.arguments.contains("--listen-x8") {
 extension AppDelegate {
     private func runX8WindowCheck(directory: URL) {
         guard ProcessInfo.processInfo.environment["WIRECAMERA_X8_ISOLATED"] == "1" else { NSApp.terminate(nil); return }
+        let arguments = CommandLine.arguments
+        let mode = arguments.firstIndex(of: "--x8-password-mode").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "once"
+        guard ["once", "remember", "saved"].contains(mode) else { NSApp.terminate(nil); return }
+        allowX8Passwords = mode != "once"
         let start = Date()
         let duration = min(max(Double(ProcessInfo.processInfo.environment["WIRECAMERA_X8_TEST_SECONDS"] ?? "") ?? 10, 10), 75)
         var selected = false
@@ -1623,21 +1629,24 @@ extension AppDelegate {
                 selected = true
                 self.picker.select(item)
                 self.picker.sendAction(self.picker.action, to: self.picker.target)
-                let code = String(decoding: FileHandle.standardInput.readData(ofLength: 6), as: UTF8.self)
-                self.moduleConnection?.submitLocalTestPassword(code)
+                let code = mode == "saved" ? "" : String(decoding: FileHandle.standardInput.readData(ofLength: 6), as: UTF8.self)
+                self.moduleConnection?.submitLocalTestPassword(code, mode: mode)
             }
             let elapsed = self.modulePreviewStarted.map { Date().timeIntervalSince($0) } ?? 0
             let visible = self.window.isVisible && self.window.attachedSheet == nil && !self.preview.isHiddenOrHasHiddenAncestor
             let displaying = visible && !self.awaitingFrames && self.overlay.isHidden && self.preview.displayLayer.sampleBufferRenderer.status == .rendering && self.preview.displayedVideoRect.width > 0 && Date().timeIntervalSince(self.lastFrameAt) < 1
             let relayed = self.remoteDevices().contains { $0.id.contains("HK-IOT") } || !self.remoteNetworks.isEmpty || self.liveSourceID != nil
             let ready = selected && self.x8Active && displaying && self.x8Authenticated && self.x8Frames >= 60 && elapsed >= duration && !relayed && !self.recordButton.isEnabled && self.activeRecordingSources.isEmpty
-            guard ready || self.moduleLastError != nil || Date().timeIntervalSince(start) > 36 + duration else { return }
+            guard ready || self.moduleLastError != nil || self.moduleConnection?.keychainError != nil || Date().timeIntervalSince(start) > 36 + duration else { return }
             timer.invalidate()
             var report: [String:Any] = [
                 "passed":ready, "frames":self.x8Frames, "seconds":elapsed, "receiver":"WireCamera",
                 "width":self.latestVideoWidth, "height":self.latestVideoHeight, "displaying":displaying,
                 "recordingEnabled":self.recordButton.isEnabled, "exposedRemotely":relayed,
                 "authenticated":self.x8Authenticated, "counters":self.localX8.statistics,
+                "usedSavedPassword":self.moduleConnection?.usedSavedPassword == true,
+                "savedAfterFirstFrame":self.moduleConnection?.savedAfterFirstFrame == true,
+                "keychainError":self.moduleConnection?.keychainError ?? 0,
                 "error":self.moduleLastError ?? "", "timestamp":ISO8601DateFormatter().string(from: Date())
             ]
             let frames = self.x8Frames
@@ -1646,6 +1655,7 @@ extension AppDelegate {
                 let stopped = self.previewSuspended && self.x8Frames == frames && self.preview.displayedVideoRect.isEmpty && !self.x8Authenticated
                 if ready { self.showMainWindow() }
                 let requiresNewLogin = self.moduleConnection?.awaitingLocalPassword == true
+                report["passwordRemembered"] = self.moduleConnection?.hasSavedPassword == true
                 report["stopped"] = stopped
                 report["requiresNewLogin"] = requiresNewLogin
                 report["passed"] = ready && stopped && requiresNewLogin

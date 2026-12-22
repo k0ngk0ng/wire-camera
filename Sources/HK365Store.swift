@@ -1,6 +1,8 @@
 import Foundation
 
 final class HK365Store {
+    static let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WireCamera")
+
     struct Device: Codable {
         let deviceID: String
         let address: String?
